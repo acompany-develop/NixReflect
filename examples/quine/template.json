@@ -1,6 +1,6 @@
 [
   {
-    "node-id": "__NODE",
-    "code": "# ========== BODY ========== \n__NODE"
+    "code": "# ========== BODY ==========\n__NODE\n",
+    "node-id": "__NODE"
   }
 ]

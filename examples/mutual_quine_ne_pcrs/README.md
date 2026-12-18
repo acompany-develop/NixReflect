@@ -31,52 +31,53 @@ Each enclave builds the peer's EIF from its recomputed source *reproducibly*, an
 
 ```mermaid
 graph TD
-  OwnNix["own /app/node.nix"]
-  --"nix eval (Kleene's trick)"--> PeerNix["peer's node.nix"]
+  OwnNix["own /app/default.nix"]
+  --"nix eval (Kleene's trick)"--> PeerNix["peer's default.nix"]
   --"reproducible build"--> PeerEif["peer's rootfs → ramdisk → EIF"]
   --"eif_build measurement"--> PeerPcrs["peer's reference PCR[0-2]"]
 
 ```
 
-## Image layout
+## Two independent projects
 
-Both EIFs are assembled by `aws-nitro-util` from:
-
-| EIF section | content | node1 vs node2 |
+| Source | Standalone output | Executable |
 | --- | --- | --- |
-| kernel + cmdline | AWS-provided blob | identical |
-| bootstrap ramdisk | `init` (compiled from source) + `nsm.ko` + `/node-id` | **differs in `/node-id`** |
-| user ramdisk | `/env`, `/cmd`, `/rootfs/**` | **differs in exactly one file** |
+| [enclave1.nix](enclave1.nix) | [Publisher](projects/enclave1/default.nix) | `/app/measure` rebuilds the auditor and prints its reference PCRs as JSON. |
+| [enclave2.nix](enclave2.nix) | [Auditor](projects/enclave2/default.nix) | `/app/audit` checks the publisher's return reference before rebuilding it and printing one line per PCR. |
 
-The user ramdisk's rootfs contains:
+Each source defines its own `build`, `image.entrypoint`, `image.run` and `reflection`.
+In the publisher, `peerSource = __ENCLAVE2;` refers to the auditor's **whole generated project**.
+The auditor contains `peerSource = __ENCLAVE1;`. Evaluating this expression on the reconstructed auditor returns the original publisher's complete `default.nix`.
 
-- `/nix/store/**` — the closure of the tool set the enclave needs at runtime (`bash`, `coreutils`, `findutils`, `cpio`, `gzip`, `jq`, `nix`, `eif_build`) plus a `payload` of byte-copies of the EIF build inputs (kernel, kernel config, **both** bootstrap ramdisks, `/env`/`/cmd` texts).
-  Identical for both.
-- `/app/run` — the entrypoint (identical),
-- `/app/closure.txt` — the store-path list (identical),
-- `/app/node.nix` — the NixReflect-transpiled quine node.
-  **The only file that differs between the two user ramdisks.**
+[template.nix](template.nix) includes [platform.nix](../nitro/platform.nix) and [rebuild.nix](rebuild.nix) as source text in each program.
+The generated files contain these libraries and pin the Nitro utility dependency themselves.
+They can be copied to unrelated directories and built separately. Neither project imports the other or reads a role setting.
 
-Every node-specific artifact (`/app/node.nix`, and which bootstrap ramdisk an image boots) is Quine-derivable, and every other build input is carried byte-for-byte inside each image — so the peer's EIF is a pure function of data each enclave already has.
+### How the publisher rebuilds the auditor
 
-At runtime `/app/run`:
+1. The publisher evaluates its own `/app/default.nix` and checks that `reflection.selfSource` reproduces the file byte for byte.
+2. It writes `reflection.peerSource` to a new file. That file is the auditor's standalone `default.nix`.
+3. It evaluates just the auditor's `image` attribute to obtain the name, version, entrypoint and executable text. This evaluation works offline inside the enclave.
+4. It packs both ramdisks and runs `eif_build` to measure the reconstructed EIF.
 
-1. evaluates `/app/node.nix` with `nix-instantiate` — the quine yields `{ self, peer, selfSource, peerSource, ... }`;
-2. sanity-checks that `selfSource` is byte-identical to its own `/app/node.nix`;
-3. re-stages the peer's rootfs (own closure + `peerSource` as `/app/node.nix`);
-4. re-packs the user ramdisk with the *same* deterministic `cpio | gzip -n` recipe `aws-nitro-util` uses at build time;
-5. re-runs `eif_build` with the same pinned inputs — selecting the *peer's* bootstrap ramdisk from the payload by node id — and prints the resulting `pcr.json`: the peer's reference PCRs.
+| Image input | Publisher running now | Reconstructed auditor |
+| --- | --- | --- |
+| `/app/default.nix` | Publisher project | Auditor project |
+| `/cmd` | `/app/measure` | `/app/audit` |
+| Executable | Publisher's `image.run` | Auditor's `image.run` with the platform shell header |
+| Bootstrap `/node.sha256` | Publisher source digest | Auditor source digest |
 
-Steps 3–5 mirror `rootfsFor` / `mkUserRamdisk` / `mkCpioArchive` / `mkEif` line by line; see the comments in [run.sh](run.sh) and [default.nix](default.nix).
+The auditor first checks that the reconstructed publisher points back to the exact installed auditor. It then performs the same image reconstruction in the opposite direction.
+The bootstrap digest makes PCR1 depend on the program source. The PCRs themselves use SHA-384.
 
-### Reproducibility
+### Reproducibility and scope
 
-The whole scheme stands on the EIF build being a *pure, pinned* function:
+The two projects target the same architecture, kernel, boot arguments, tool closure and ramdisk layout.
+`/app/platform` carries the pinned kernel, kernel config, `init`, `nsm.ko`, shell header, environment and closure list.
+The offline builder implements this layout with `cpio`, `gzip` and `eif_build`. It can reproduce different programs on that platform. A project that requires different system dependencies or a new layout also needs the corresponding inputs and build steps inside its peer.
 
-- `flake.lock` pins `nixpkgs`, `aws-nitro-util`, and (transitively) the exact derivations of every tool that participates in the rebuild, on the host and inside the enclaves alike.
-  **Commit `flake.lock` and keep it fixed**: the two images and the in-enclave rebuild must all come from the same lock.
-- The very same store paths that build the images are copied *into* the images, so the in-enclave rebuild runs the same `cpio`, `gzip`, and `eif_build` binaries, bit for bit, that the host used.
-- `aws-nitro-util` zeroes timestamps and build metadata, making `image.eif` itself deterministic.
+The standalone dependency pin in [platform.nix](../nitro/platform.nix) and the repository's `flake.lock` select the same revision of `aws-nitro-util`.
+Keep them aligned when upgrading. The full image comparison in Step 3 catches differences in the reconstructed bytes.
 
 ## Prerequisites
 
@@ -113,8 +114,9 @@ The whole scheme stands on the EIF build being a *pure, pinned* function:
 
 ### Tested environment
 
-Verified end to end on both **x86\_64** and **AArch64**: both enclaves booted on real Nitro hardware, and the PCRs each reconstructed for its peer matched both the peer's build-time `pcr.json` and the values the hypervisor reports (`nitro-cli describe-enclaves --metadata`) for a non-debug run of the peer.
-(PCR values are architecture-specific; the sample outputs under [Run](#run) are from the AArch64 host.)
+The console samples below come from the x86_64 host.
+Both enclaves printed the peer's build-time PCRs. In non-debug mode, `nitro-cli describe-enclaves --metadata` also reported each image's own build-time PCRs.
+The AArch64 configuration records an earlier version of this example.
 
 #### x86\_64 host
 
@@ -122,7 +124,7 @@ Verified end to end on both **x86\_64** and **AArch64**: both enclaves booted on
 | --- | --- |
 | Instance type | `m6a.xlarge` (4 vCPU / 16 GiB RAM; AMD EPYC 7R13, 2 threads/core), **Nitro Enclaves: enabled** |
 | AMI | `ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-20260604` (`ami-0e5497a77ef21b5ac`, us-east-2) |
-| OS / Kernel | Ubuntu 26.04 LTS / 7.0.0-1006-aws |
+| OS / Kernel | Ubuntu 26.04 LTS / 7.0.0-1009-aws |
 | Storage | 64 GiB |
 | Enclave allocator pool | `memory_mib: 8192`, `cpu_count: 2` |
 | Per-enclave allocation | `--memory 8192 --cpu-count 2` |
@@ -146,51 +148,48 @@ Verified end to end on both **x86\_64** and **AArch64**: both enclaves booted on
 
 #### Enclaves
 
-Build inputs, pinned by `flake.lock` — these fully determine the images and everything that runs *inside* the enclaves, so they hold on any build machine:
-
-| input | pinned rev | supplies |
-| --- | --- | --- |
-| `nixpkgs` | `nixos-unstable` @ `624af66` | Python 3.12.13, which runs the transpiler at build time |
-| `nitro-util` | [monzo/aws-nitro-util](https://github.com/monzo/aws-nitro-util) @ `b529ed6` | `mkEif` and friends, `eif_build`, `init`, the AWS kernel/`nsm.ko` blobs |
-| `nitro-util/nixpkgs` | `d8fe5e6` | every tool packed into (and re-used inside) the images: Nix 2.18.2, bash 5.2p26, coreutils 9.4, `cpio`, `gzip`, `jq` |
-
-A different lock — like a different architecture — will produce different (still internally consistent) PCRs; commit `flake.lock` and keep it fixed across the fleet.
+The standalone projects pin [monzo/aws-nitro-util](https://github.com/monzo/aws-nitro-util) at `b529ed6`.
+Its lock pins the Nix packages at `d8fe5e6` for the build and runtime tools.
+Python is needed only when regenerating the projects from their inputs.
 
 ## Run
 
-### Step 1 — transpilation (optional)
+### Step 1 — inspect the standalone projects
 
-From the repo root:
+Run from the repository root. The `-nodes` package transpiles [template.json](template.json) and puts each output in its own directory.
 
 ```bash
 nix build .#mutual-quine-ne-pcrs-nodes -o nodes
-cat nodes/node___ENCLAVE1.nix
+nix eval --raw -f nodes/enclave1/default.nix image.run
+nix eval --raw -f nodes/enclave1/default.nix peerSource | cmp - nodes/enclave2/default.nix
+nix eval --raw -f nodes/enclave2/default.nix peerSource | cmp - nodes/enclave1/default.nix
 ```
 
-You can also run the transpiler directly, without Nix:
+The same files are committed under [projects/](projects/).
+To modify either program, [regenerate both projects](../../README.md#standalone-nitro-projects) after editing.
+
+### Step 2 — build each EIF independently
+
+The host needs Nix with flakes enabled and access to the pinned dependencies.
+Each command uses just one generated `default.nix`. You can run it from a separate checkout containing only that file.
 
 ```bash
-PYTHONPATH=src python3 -m nixreflect examples/mutual_quine_ne_pcrs/template.json out/
+nix build -f nodes/enclave1/default.nix eif -o eif1
+nix build -f nodes/enclave2/default.nix eif -o eif2
 ```
 
-Each node evaluates to `{ self, peer, selfSource, peerSource, peerSourceSha256 }`, reconstructed entirely from the JSON blob embedded in the node itself.
+The root flake also exposes `.#mutual-quine-ne-pcrs-eif1` and `.#mutual-quine-ne-pcrs-eif2` from the committed projects.
 
-### Step 2 — EIF build
+Inspect the reference measurements from the two host builds.
 
 ```bash
-nix build .#mutual-quine-ne-pcrs-eif1 -o eif1
-nix build .#mutual-quine-ne-pcrs-eif2 -o eif2
-
-cat eif1/pcr.json   # node1's reference PCRs
-cat eif2/pcr.json   # node2's reference PCRs
+cat eif1/pcr.json
+cat eif2/pcr.json
 ```
-
-The first build compiles `eif_build` and `init` from source and downloads the pinned tool closure; subsequent builds are cheap.
-Note `nix build` will always reproduce the same `image.eif` and `pcr.json` — that determinism is what the enclaves exploit.
 
 ### Step 3 — hardware-free verification
 
-The flake ships checks that re-run **the exact enclave entrypoint** against each image's pristine rootfs and compare the PCRs it reconstructs for its peer with the peer's actual build:
+The checks re-run the enclave entrypoint against each image's pristine rootfs and compare the reconstructed project, PCRs and exact EIF bytes with the peer's independent build.
 
 ```bash
 nix build .#checks.$(nix eval --raw --impure --expr builtins.currentSystem).mutual-quine-ne-pcrs-verify-1-rebuilds-2
@@ -203,81 +202,69 @@ If these pass, what the enclaves will print on real hardware is already determin
 
 ### Step 4 — run on Nitro Enclaves
 
-The sample outputs below are actual values measured on the AArch64 host of the [tested environment](#tested-environment) with the committed `flake.lock`; your run reproduces them bit for bit as long as the lock is unchanged and the architecture matches (an x86\_64 run yields different, equally reproducible values).
+These measurements depend on the two programs, the transpiler, the image build inputs and the architecture.
+Compare them with your own `eif1/pcr.json` and `eif2/pcr.json`.
 
-**Enclave 1** — boot it and attach to its console:
+Boot **enclave 1** and attach to its console. After reading the output, press Ctrl+C to leave the console.
 
 ```bash
-nitro-cli run-enclave \
+enclave_id=$(nitro-cli run-enclave \
   --eif-path eif1/image.eif \
-  --memory 2048 --cpu-count 2 \
-  --debug-mode
+  --memory 8192 --cpu-count 2 \
+  --debug-mode | jq -r .EnclaveID)
 
-nitro-cli console --enclave-id "$(nitro-cli describe-enclaves | jq -r '.[0].EnclaveID')"
+nitro-cli console --enclave-id "$enclave_id"
 ```
 
-After boot, enclave 1 evaluates its quine, rebuilds its peer, and prints:
+Enclave 1 prints the measurements of enclave 2.
 
 ```console
-==[ NixReflect mutual quine -- Nitro Enclave edition ]==
+launched cmd=/app/measure
 warning: the group 'nixbld' specified in 'build-users-group' does not exist
-self: __ENCLAVE1
-peer: __ENCLAVE2
-self-render is byte-identical to /app/node.nix
-
-==[ reference PCRs for peer enclave __ENCLAVE2 ]==
+self-render is byte-identical to /app/default.nix
+warning: the group 'nixbld' specified in 'build-users-group' does not exist
+Reference measurements for the auditor
 {
   "HashAlgorithm": "Sha384 { ... }",
-  "PCR0": "46c149390da0e5d0ec62945ed5d74931b08e257a9dba5168404c8c188d24eea1c21d82523cb316346af4701b24d1ac54",
-  "PCR1": "dedb7471a4bbc7b6b8716cef81429c270c0ecb6c401e24c7c8c467adee43dc9656077d648e0139f2996bb1e5c5d342f8",
-  "PCR2": "640ce90e3cdbf9956845284ec1a5cc4c10fcff1a589d35e31256224bad051e1a93b907444386afa2b4bae4d0a20e79c2"
+  "PCR0": "bd8c9892b904a52b98756dae721c130be56f317bd11d8f2a91b771ee42ab06785ed19b6ed3da2cb8400effc06feddcf5",
+  "PCR1": "c4010586716e5af223a1f2236730e820f43de1afe6fa4cdfaa1ce2d668df19a095bf1b0a6a3d4009e0fb45988f02a1e7",
+  "PCR2": "2052c1a5520f2f10bbe34f817b3fd6fc5405019dc5ef031004f6ff760ae3d8bcabacdd7bcafdc132fb02309ef8b01b8e"
 }
-
-compare against the peer's build-time pcr.json and its (non-debug) attestation document.
 ```
 
-These are exactly `eif2/pcr.json`'s values.
-Terminate it:
+These values match `eif2/pcr.json`. Stop enclave 1 before starting enclave 2.
 
 ```bash
-nitro-cli terminate-enclave --all
+nitro-cli terminate-enclave --enclave-id "$enclave_id"
 ```
 
-**Enclave 2** — same commands with `eif2/image.eif`:
+Repeat with **enclave 2**.
 
 ```bash
-nitro-cli run-enclave \
+enclave_id=$(nitro-cli run-enclave \
   --eif-path eif2/image.eif \
   --memory 8192 --cpu-count 2 \
-  --debug-mode
+  --debug-mode | jq -r .EnclaveID)
 
-nitro-cli console --enclave-id "$(nitro-cli describe-enclaves | jq -r '.[0].EnclaveID')"
+nitro-cli console --enclave-id "$enclave_id"
 ```
 
 ```console
-==[ NixReflect mutual quine -- Nitro Enclave edition ]==
+launched cmd=/app/audit
 warning: the group 'nixbld' specified in 'build-users-group' does not exist
-self: __ENCLAVE2
-peer: __ENCLAVE1
-self-render is byte-identical to /app/node.nix
-
-==[ reference PCRs for peer enclave __ENCLAVE1 ]==
-{
-  "HashAlgorithm": "Sha384 { ... }",
-  "PCR0": "25ab88a08497a612730a544d43b7915f833c49cf2f61fbbc99d4b27a578369c3796de241c5c8c7dcc96506515a23abe1",
-  "PCR1": "d03d2dda4749caa29cc6d866e2d68d6af682b6f8620b80b929c8ddbc898d88f622c260b6fcdd4ee06b10790e490c5099",
-  "PCR2": "0658d33092eb2744b4110c06f56ec77981793e5ce88cc10fdf888119b2b16f31504c553f5485d12e47ab6ccef1407118"
-}
-
-compare against the peer's build-time pcr.json and its (non-debug) attestation document.
+self-render is byte-identical to /app/default.nix
+warning: the group 'nixbld' specified in 'build-users-group' does not exist
+Publisher references this auditor byte for byte
+warning: the group 'nixbld' specified in 'build-users-group' does not exist
+PCR0=189690452dc0c798b420f17e4df2ad99c89862c41761c07a3a099b912b4bf98d48d6c4f00766c78b2ba40fc7fca27531
+PCR1=c34356055b03fb65ebae1f063fc6eae8c7b2c728a3ddddf35b2993870ea486bd295741c7d9b79b9c7b1d1a05ea2e58b4
+PCR2=866ac8f837530ac89d0df824b2e88bc0379755b275887838ee6b4c01565f532874f8c32ce60f210423dfe6e20b3f533e
 ```
 
-— and these are exactly `eif1/pcr.json`'s values, the same measurements the Nitro hypervisor reports for a (non-debug) run of enclave 1 (`nitro-cli describe-enclaves --metadata`).
-Each enclave derived, from itself alone, exactly the measurements the hypervisor attests for the other.
-Note the two enclaves share none of PCR0/1/2 — the node-specific bootstrap ramdisk splits PCR1 as well.
+These values match `eif1/pcr.json`. The programs differ in all three measurements, including PCR1 because of `/node.sha256`.
 
 ```bash
-nitro-cli terminate-enclave --all
+nitro-cli terminate-enclave --enclave-id "$enclave_id"
 ```
 
 ## Next steps
@@ -291,10 +278,7 @@ A natural next step is to connect the two enclaves over vsock, exchange NSM atte
   The console output (the peer's reference values) is unaffected; run without `--debug-mode` for real attestation.
 - **Memory**: the enclave copies its tool closure, restages the peer's rootfs and packs an EIF in RAM.
   8 GiB is comfortable; shrink `appEnv` if you need less.
-- The runtime rebuild in `run.sh` mirrors `aws-nitro-util`'s `mkUserRamdisk`, `mkCpioArchive` and `mkEif` recipes.
-  If you bump the `nitro-util` input, re-run `nix flake check` — it will catch any drift between the two.
-- `verify` also byte-compares the reconstructed `image.eif` with the built one.
-  PCR equality is the load-bearing check; EIF metadata is not measured.
+- When editing the image format, update [rebuild.nix](rebuild.nix) and regenerate the two projects. Run `nix flake check` to verify both directions.
 
 ## References
 
