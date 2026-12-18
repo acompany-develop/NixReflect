@@ -72,7 +72,22 @@ The Nix-specific differences:
 
 ## Example code
 
-Generated `.nix` files are evaluated with `nix eval` (any recent Nix with `nix-command` enabled; `nix-instantiate --eval --strict` works too).
+Every example includes a ready-to-use `template.json` for the CLI.
+To edit an example, follow the file references in its `template.nix`.
+For example, [mutual_quine/template.nix](examples/mutual_quine/template.nix) associates `__NODE1` with [node1.nix](examples/mutual_quine/node1.nix) and `__NODE2` with [node2.nix](examples/mutual_quine/node2.nix).
+Each file contains a Nix expression with its placeholders intact.
+
+After editing a program, run the [converter](examples/generate-templates.sh) from the repository root. It requires Bash, Nix and jq.
+
+```bash
+./examples/generate-templates.sh          # regenerate every template.json
+./examples/generate-templates.sh --check  # compare without writing
+```
+
+The converter evaluates each `template.nix` to read the node files as text.
+NixReflect then expands the placeholders when you transpile the resulting JSON.
+For the three examples below, rerun the corresponding transpilation command after editing and include the regenerated `node___*.nix` files with your changes.
+For Nitro, [regenerate both standalone projects](#standalone-nitro-projects) from the updated JSON.
 
 ### quine
 
@@ -104,7 +119,7 @@ nix eval --raw -f examples/mutual_quine/node___NODE1.nix; echo
 nix eval --raw -f examples/mutual_quine/node___NODE2.nix; echo
 
 # Verify
-sha256sum examples/mutual_quine/*.nix
+sha256sum examples/mutual_quine/node___*.nix
 ```
 
 ### trinity_quine
@@ -122,23 +137,46 @@ nix eval --raw -f examples/trinity_quine/node___NODE2.nix; echo
 nix eval --raw -f examples/trinity_quine/node___NODE3.nix; echo
 
 # Verify
-sha256sum examples/trinity_quine/*.nix
+sha256sum examples/trinity_quine/node___*.nix
 ```
 
-### mutual_quine_ne_sha — mutual quine as AWS Nitro Enclaves (source digests)
+### Standalone Nitro projects
 
-Two **Nitro Enclave images** (EIFs), built with [monzo/aws-nitro-util](https://github.com/monzo/aws-nitro-util), that differ in exactly one file — the quine node — and at runtime *each reconstructs the other's exact Nix source and prints its SHA-384 digest*, with no network and no shared state.
-Nothing is rebuilt inside the enclave: this is the Kleene fixed point of `mutual_quine`, demonstrated in isolation on Nitro hardware, and the gentle on-ramp to the full PCR reconstruction below.
+Each NixReflect output in the Nitro examples is a complete, separately buildable `default.nix`. It defines the project's image, executable, build recipe and pinned Nitro dependency.
+You can copy a single project to a different repository. On a Linux build host with flakes enabled, try the following from the repository root.
 
-Unlike the examples above, running it requires an **EC2 instance with AWS Nitro Enclaves enabled**, but only modest resources (~2 GiB of enclave memory).
-See the tutorial in [`examples/mutual_quine_ne_sha/`](examples/mutual_quine_ne_sha/README.md).
+```bash
+project=$(mktemp -d)
+cp examples/mutual_quine_ne_pcrs/projects/enclave1/default.nix "$project/"
+(cd "$project" && nix build -f ./default.nix eif)
+nix eval --raw -f "$project/default.nix" peerSource | cmp - examples/mutual_quine_ne_pcrs/projects/enclave2/default.nix
+```
 
-### mutual_quine_ne_pcrs — mutual quine as AWS Nitro Enclaves (reference PCRs)
+The last command uses the second project only as a comparison target.
+The first project's `peerSource` reconstructs the second project's *entire file*, including the expression that reconstructs the first project.
+That cycle is where the fixed point matters. Each executable has a fixed entrypoint and takes no role parameter.
 
-The full scheme: the two EIFs are built *reproducibly*, and each enclave *rebuilds the other enclave's image inside itself at runtime* and prints the peer's reference **PCR values** — the measurements the Nitro hypervisor attests — derived intrinsically, with no network and no shared state.
+| Example | Publisher | Auditor |
+| --- | --- | --- |
+| [Source digests](examples/mutual_quine_ne_sha/README.md) | [enclave1.nix](examples/mutual_quine_ne_sha/enclave1.nix) prints checksums of the auditor project. | [enclave2.nix](examples/mutual_quine_ne_sha/enclave2.nix) checks the return reference and reports the publisher's digests as JSON. |
+| [Reference PCRs](examples/mutual_quine_ne_pcrs/README.md) | [enclave1.nix](examples/mutual_quine_ne_pcrs/enclave1.nix) rebuilds the auditor EIF and prints its PCR document. | [enclave2.nix](examples/mutual_quine_ne_pcrs/enclave2.nix) checks the return reference before rebuilding the publisher and reporting each PCR. |
 
-Running this one requires an **EC2 instance with AWS Nitro Enclaves enabled** and ample resources — it builds the EIFs on the host and each enclave rebuilds its peer's EIF in RAM (the tested setups are `m6a.xlarge` for x86\_64 and `m6g.xlarge` for AArch64: 4 vCPUs / 16 GiB, of which 2 vCPUs / 8 GiB go to the enclave).
-See the full tutorial in [`examples/mutual_quine_ne_pcrs/`](examples/mutual_quine_ne_pcrs/README.md) for the instance prerequisites, host setup, and a step-by-step walk-through.
+To change a project, edit its `enclave1.nix` or `enclave2.nix` input.
+The template includes [platform support](examples/nitro/platform.nix) as source text before transpilation.
+Run the following commands with Python 3.12 or newer to refresh the generated files.
+
+```bash
+./examples/generate-templates.sh
+out=$(mktemp -d)
+for example in examples/mutual_quine_ne_{sha,pcrs}; do
+  PYTHONPATH=src python3 -m nixreflect "$example/template.json" "$out"
+  cp "$out/node___ENCLAVE1.nix" "$example/projects/enclave1/default.nix"
+  cp "$out/node___ENCLAVE2.nix" "$example/projects/enclave2/default.nix"
+done
+```
+
+The projects build independently after generation. A change to either input requires regenerating **both** files so the embedded references describe the same revision.
+The top-level flake exposes the committed projects' builds and runs cross-project checks through [integration.nix](examples/nitro/integration.nix).
 
 ## Tests
 
@@ -148,6 +186,9 @@ All examples are covered end to end by flake checks ([`examples/checks.nix`](exa
 nix flake check -L
 ```
 
-For each example this transpiles the template from scratch, asserts the output is byte-identical to the committed node files, evaluates the emitted nodes and asserts their quine property (self-reproduction / peer digests).
+The `template-drift` check compares every bundled `template.json` with fresh converter output.
+For `quine`, `mutual_quine` and `trinity_quine`, the checks compare the generated files with the committed copies and verify self-reproduction or peer digests.
 
-For the Nitro Enclave examples the `mutual-quine-ne-sha-verify-*` and `mutual-quine-ne-pcrs-verify-*` checks additionally re-run the enclave entrypoint against each image's rootfs and demand that what it reconstructs for its peer — the peer's source and SHA-384 digest (`_sha`), or the peer's EIF and PCRs (`_pcrs`) — matches the peer's actual build; the mutual-quine property is proven without Nitro hardware.
+For both Nitro examples, the checks compare fresh output with each standalone `default.nix` and check that the executables differ. They also add an unrelated node at the start of the template and verify that each program still reconstructs its intended peer.
+The Linux checks also run the actual entrypoints against each image's rootfs.
+They compare the reconstructed source and both digests (`_sha`) or the reconstructed source, PCRs and exact EIF bytes (`_pcrs`) against the peer's build without requiring Nitro hardware.

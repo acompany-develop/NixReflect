@@ -31,7 +31,7 @@
         {
           packages.default = nixreflect;
           packages.nixreflect = nixreflect;
-          devShells.default = pkgs.mkShell { packages = [ pkgs.python3 ]; };
+          devShells.default = pkgs.mkShell { packages = [ pkgs.python3 pkgs.jq ]; };
           # transpile every example and assert its quine property end to end
           checks = import ./examples/checks.nix { inherit pkgs; };
         }))
@@ -40,32 +40,31 @@
       # the Linux system matching the enclave's architecture
       (flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
         let
-          nitro = nitro-util.lib.${system};
-          eifInit = nitro-util.packages.${system}.eif-init;
-          # in-enclave SHA-384 of the peer's source only; no rebuild inside
-          mqSha = import ./examples/mutual_quine_ne_sha {
-            inherit nitro eifInit;
-          };
-          # full in-enclave rebuild of the peer's EIF, yielding its PCRs
-          mqPcrs = import ./examples/mutual_quine_ne_pcrs {
-            inherit nitro eifInit;
-            eifBuild = nitro-util.packages.${system}.eif_build;
-          };
+          inherit (import ./examples/nitro/integration.nix {
+            inherit system;
+            nitroUtil = nitro-util;
+          }) nodes project checkHashes checkImage;
+          sha = ./examples/mutual_quine_ne_sha;
+          pcrs = ./examples/mutual_quine_ne_pcrs;
+          publisher = project (sha + "/projects/enclave1");
+          auditor = project (sha + "/projects/enclave2");
+          measurer = project (pcrs + "/projects/enclave1");
+          verifier = project (pcrs + "/projects/enclave2");
         in
         {
           packages = {
-            mutual-quine-ne-sha-nodes = mqSha.nodes;
-            mutual-quine-ne-sha-eif1 = mqSha.eifs.node1;
-            mutual-quine-ne-sha-eif2 = mqSha.eifs.node2;
-            mutual-quine-ne-pcrs-nodes = mqPcrs.nodes;
-            mutual-quine-ne-pcrs-eif1 = mqPcrs.eifs.node1;
-            mutual-quine-ne-pcrs-eif2 = mqPcrs.eifs.node2;
+            mutual-quine-ne-sha-nodes = nodes sha;
+            mutual-quine-ne-sha-eif1 = publisher.eif;
+            mutual-quine-ne-sha-eif2 = auditor.eif;
+            mutual-quine-ne-pcrs-nodes = nodes pcrs;
+            mutual-quine-ne-pcrs-eif1 = measurer.eif;
+            mutual-quine-ne-pcrs-eif2 = verifier.eif;
           };
           checks = {
-            mutual-quine-ne-sha-verify-1-hashes-2 = mqSha.verify.node1;
-            mutual-quine-ne-sha-verify-2-hashes-1 = mqSha.verify.node2;
-            mutual-quine-ne-pcrs-verify-1-rebuilds-2 = mqPcrs.verify.node1;
-            mutual-quine-ne-pcrs-verify-2-rebuilds-1 = mqPcrs.verify.node2;
+            mutual-quine-ne-sha-verify-1-hashes-2 = checkHashes publisher auditor;
+            mutual-quine-ne-sha-verify-2-hashes-1 = checkHashes auditor publisher;
+            mutual-quine-ne-pcrs-verify-1-rebuilds-2 = checkImage measurer verifier;
+            mutual-quine-ne-pcrs-verify-2-rebuilds-1 = checkImage verifier measurer;
           };
         }));
 }
